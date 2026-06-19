@@ -1,0 +1,6 @@
+# never commit credentials or local cruft
+*.credentials.json
+.credentials.json
+auth-accounts/
+*.bak
+.DS_Store

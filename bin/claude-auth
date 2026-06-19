@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# claude-auth — switch Claude Code subscription logins in-place (same ~/.claude folder).
+# Mirrors codex-auth, but for Claude. Linux: creds live in ~/.claude/.credentials.json.
+set -euo pipefail
+
+CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+LIVE="$CLAUDE_DIR/.credentials.json"
+STORE="$CLAUDE_DIR/auth-accounts"
+ACTIVE="$STORE/.active"
+mkdir -p "$STORE"
+
+die() { echo "error: $*" >&2; exit 1; }
+active_name() { [ -f "$ACTIVE" ] && cat "$ACTIVE" || true; }
+
+cmd_save() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "usage: claude-auth save <name>"
+  [ -f "$LIVE" ] || die "no live credentials at $LIVE — run 'claude' and /login first"
+  cp -f "$LIVE" "$STORE/$name.json"; chmod 600 "$STORE/$name.json"
+  echo "$name" > "$ACTIVE"
+  echo "saved current login as '$name' (now active)"
+}
+
+cmd_switch() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "usage: claude-auth switch <name>"
+  [ -f "$STORE/$name.json" ] || die "no saved account '$name' (see: claude-auth list)"
+  [ -f "$LIVE" ] && cp -f "$LIVE" "$STORE/.last-live.json"
+  cp -f "$STORE/$name.json" "$LIVE"; chmod 600 "$LIVE"
+  echo "$name" > "$ACTIVE"
+  echo "switched to '$name'. Restart any running 'claude' session for it to take effect."
+}
+
+cmd_remove() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "usage: claude-auth remove <name>"
+  [ -f "$STORE/$name.json" ] || die "no saved account '$name'"
+  rm -f "$STORE/$name.json"
+  [ "$(active_name)" = "$name" ] && rm -f "$ACTIVE"
+  echo "removed '$name'"
+}
+
+cmd_current() { local c; c="$(active_name)"; echo "${c:-<unknown>}"; }
+
+cmd_list() {
+  local live=0
+  [ "${1:-}" = "--live" ] && live=1
+  STORE="$STORE" ACTIVE_NAME="$(active_name)" LIVE_FETCH="$live" python3 - <<'PY'
+import os, json, time, glob, urllib.request
+from datetime import datetime, timezone
+
+store = os.environ["STORE"]
+active = os.environ.get("ACTIVE_NAME", "")
+do_live = os.environ.get("LIVE_FETCH") == "1"
+
+def fetch_usage(tok):
+    req = urllib.request.Request(
+        "https://api.anthropic.com/api/oauth/usage",
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "anthropic-beta": "oauth-2025-04-20",
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+            "User-Agent": "claude-auth",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=8) as r:
+        return json.load(r)
+
+def reset_hhmm(iso):
+    try:
+        dt = datetime.fromisoformat(iso).astimezone()
+        return dt.strftime("%H:%M")
+    except Exception:
+        return "?"
+
+rows = []
+for f in sorted(glob.glob(os.path.join(store, "*.json"))):
+    name = os.path.basename(f)[:-5]
+    if name in (".last-live", ".active"):
+        continue
+    try:
+        o = json.load(open(f)).get("claudeAiOauth", {})
+    except Exception:
+        o = {}
+    plan = o.get("subscriptionType", "?")
+    tier = (o.get("rateLimitTier", "?") or "?").replace("default_", "")
+    exp = o.get("expiresAt")
+    if isinstance(exp, (int, float)):
+        token = "ok" if exp / 1000 > time.time() else "expired"
+    else:
+        token = "?"
+    five = seven = "-"
+    if do_live and o.get("accessToken"):
+        try:
+            u = fetch_usage(o["accessToken"])
+            fh, sd = u.get("five_hour") or {}, u.get("seven_day") or {}
+            if fh.get("utilization") is not None:
+                five = f"{round(fh['utilization'])}% ({reset_hhmm(fh.get('resets_at',''))})"
+            if sd.get("utilization") is not None:
+                seven = f"{round(sd['utilization'])}% ({reset_hhmm(sd.get('resets_at',''))})"
+        except Exception as e:
+            code = getattr(e, "code", None)
+            five = seven = "stale" if code == 401 else "n/a"
+    rows.append((name, plan, tier, token, five, seven))
+
+if not rows:
+    print("(no saved accounts — use: claude-auth save <name>)")
+    raise SystemExit
+
+headers = ["", "ACCOUNT", "PLAN", "TIER", "TOKEN"]
+if do_live:
+    headers += ["5H (used)", "7D (used)"]
+table = [headers]
+for name, plan, tier, token, five, seven in rows:
+    mark = "*" if name == active else " "
+    row = [mark, name, plan, tier, token]
+    if do_live:
+        row += [five, seven]
+    table.append(row)
+
+widths = [max(len(r[i]) for r in table) for i in range(len(headers))]
+for r in table:
+    print("  ".join(c.ljust(widths[i]) for i, c in enumerate(r)).rstrip())
+if not do_live:
+    print("\ntip: claude-auth list --live  for real 5h / 7d usage %")
+PY
+}
+
+case "${1:-}" in
+  save)    shift; cmd_save "$@" ;;
+  switch)  shift; cmd_switch "$@" ;;
+  list|ls) shift; cmd_list "${1:-}" ;;
+  remove|rm) shift; cmd_remove "$@" ;;
+  current) cmd_current ;;
+  *) cat >&2 <<EOF
+claude-auth — swap Claude Code logins in place (~/.claude stays the same)
+
+  claude-auth save <name>      capture current login under <name>
+  claude-auth switch <name>    make <name> the active login
+  claude-auth list [--live]    list accounts (* active); --live shows 5h/7d usage %
+  claude-auth current          print active account name
+  claude-auth remove <name>    delete a saved account
+
+Workflow:
+  1) claude          # /login as account A
+  2) claude-auth save marketing
+  3) claude          # /login as account B
+  4) claude-auth save personal
+  5) claude-auth switch marketing   # swap anytime; restart claude
+
+Notes:
+  --live calls Anthropic's OAuth usage endpoint per account. Only the
+  active account's token stays fresh; stashed copies may show 'stale'
+  until you switch into them (claude refreshes the token on use).
+EOF
+  exit 1 ;;
+esac
